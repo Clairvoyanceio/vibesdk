@@ -28,7 +28,7 @@
             "name": "API_RATE_LIMITER",
             "type": "ratelimit",
             "namespace_id": "2101",
-            "simple": { "limit": 1000, "period": 60 }
+            "simple": { "limit": 10000, "period": 60 }
         },
         {
             "name": "AUTH_RATE_LIMITER",
@@ -68,7 +68,7 @@
             "instance_type": {
                 "vcpu": 4,
                 "memory_mib": 4096,
-                "disk_mb": 10240
+                "disk_mb": 6144
             },
             "rollout_step_percentage": 100
 		}
@@ -112,6 +112,9 @@
             "remote": true
         }
     ],
+    // "placement": {
+    //   "mode": "smart"
+    // },
 	"migrations": [
 		{
 			"new_sqlite_classes": [
@@ -133,15 +136,16 @@
             "custom_domain": true
         },
         {
-            "pattern": "*build.cloudflare.dev/*",
+            "pattern": "*build-preview.cloudflare.dev/*",
             "custom_domain": false,
-            "zone_id": "f14aecaf571802180f79dcba9a8d34c3"
+            "zone_id": "db01fac4261b2604aacad8410443a3e2"
         }
     ],
 	"vars": {
         "TEMPLATES_REPOSITORY": "https://github.com/cloudflare/vibesdk-templates",
         "ALLOWED_EMAIL": "",
         "DISPATCH_NAMESPACE": "vibesdk-default-namespace",
+        "ENABLE_READ_REPLICAS": "true",
         "CLOUDFLARE_AI_GATEWAY": "vibesdk-gateway",
         "CUSTOM_DOMAIN": "",
         "MAX_SANDBOX_INSTANCES": "10",

@@ -77,8 +77,15 @@ function deepMerge<T>(
     
     return result as T;
 }
+
+export interface GlobalMessagingSettings {
+    globalUserMessage: string;
+    changeLogs: string;
+}
+
 export interface GlobalConfigurableSettings {
     security: ConfigurableSecuritySettings;
+    globalMessaging: GlobalMessagingSettings;
 }
 
 type StoredConfig = DeepPartial<GlobalConfigurableSettings>;
@@ -91,7 +98,11 @@ export async function getGlobalConfigurableSettings(env: Env): Promise<GlobalCon
     }
     // Get default configuration
     const defaultConfig: GlobalConfigurableSettings = {
-        security: getConfigurableSecurityDefaults()
+        security: getConfigurableSecurityDefaults(),
+        globalMessaging: {
+            globalUserMessage: "",
+            changeLogs: ""
+        }
     };
     
     try {
@@ -126,8 +137,9 @@ export async function getUserConfigurableSettings(env: Env, userId: string, glob
     }
 
     if (invocationUserCache.has(userId)) {
-        logger.info(`Using cached configuration for user ${userId}`);
-        return invocationUserCache.get(userId)!;
+        const conf = invocationUserCache.get(userId)!
+        logger.info(`Using cached configuration for user ${userId}`, conf);
+        return conf;
     }
     try {
         // Try to fetch override config from KV
