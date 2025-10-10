@@ -1,6 +1,5 @@
 import { Agent, Connection } from 'agents';
 import { 
-    AgentActionType, 
     Blueprint, 
     PhaseConceptGenerationSchemaType, 
     PhaseConceptType,
@@ -10,7 +9,7 @@ import {
 import { GitHubPushRequest, PreviewType, StaticAnalysisResponse, TemplateDetails } from '../../services/sandbox/sandboxTypes';
 import {  GitHubExportResult } from '../../services/github/types';
 import { CodeGenState, CurrentDevState, MAX_PHASES, FileState } from './state';
-import { AllIssues, AgentSummary, ScreenshotData, AgentInitArgs, PhaseExecutionResult } from './types';
+import { AllIssues, AgentSummary, AgentInitArgs, PhaseExecutionResult, UserContext } from './types';
 import { MAX_DEPLOYMENT_RETRIES, PREVIEW_EXPIRED_ERROR, WebSocketMessageResponses } from '../constants';
 import { broadcastToConnections, handleWebSocketClose, handleWebSocketMessage } from './websocket';
 import { createObjectLogger, StructuredLogger } from '../../logger';
@@ -42,6 +41,9 @@ import { prepareCloudflareButton } from '../../utils/deployToCf';
 import { AppService } from '../../database';
 import { RateLimitExceededError } from 'shared/types/errors';
 import { generateId } from 'worker/utils/idGenerator';
+import type { ImageAttachment } from '../../types/image-attachment';
+import { OperationOptions } from '../operations/common';
+import { CodingAgentInterface } from '../services/implementations/CodingAgent';
 
 interface WebhookPayload {
     event: {
@@ -77,14 +79,13 @@ interface Operations {
 }
 
 /**
- * SimpleCodeGeneratorAgent - Deterministically orhestrated AI-powered code generation
+ * SimpleCodeGeneratorAgent - Deterministically orhestrated agent
  * 
  * Manages the lifecycle of code generation including:
- * - Blueprint-based phase generation
- * - Real-time file streaming with WebSocket updates
+ * - Blueprint, phase generation, phase implementation, review cycles orchestrations
+ * - File streaming with WebSocket updates
  * - Code validation and error correction
  * - Deployment to sandbox service
- * - Review cycles with automated fixes
  */
 export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
     protected projectSetupAssistant: ProjectSetupAssistant | undefined;
@@ -92,8 +93,13 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
     protected fileManager: FileManager = new FileManager(
         new StateManager(() => this.state, (s) => this.setState(s)),
     );
+    protected codingAgent: CodingAgentInterface = new CodingAgentInterface(this);
 
     private previewUrlCache: string = '';
+    
+    // In-memory storage for user-uploaded images (not persisted in DO state)
+    // These are temporary and will be lost if the DO is evicted
+    private pendingUserImages: ImageAttachment[] = [];
     
     protected operations: Operations = {
         codeReview: new CodeReviewOperation(),
@@ -110,98 +116,30 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
     // Deployment queue management to prevent concurrent deployments
     private currentDeploymentPromise: Promise<PreviewType | null> | null = null;
     
+    private healthCheckInterval: ReturnType<typeof setInterval> | null = null;
+    
     public _logger: StructuredLogger | undefined;
+
+    private initLogger(agentId: string, sessionId: string, userId: string) {
+        this._logger = createObjectLogger(this, 'CodeGeneratorAgent');
+        this._logger.setObjectId(agentId);
+        this._logger.setFields({
+            sessionId,
+            agentId,
+            userId,
+        });
+        return this._logger;
+    }
 
     logger(): StructuredLogger {
         if (!this._logger) {
-            this._logger = createObjectLogger(this, 'CodeGeneratorAgent');
-            this._logger.setObjectId(this.getAgentId());
-            this._logger.setFields({
-                sessionId: this.state.sessionId,
-                agentId: this.getAgentId(),
-                userId: this.state.inferenceContext.userId,
-            });
+            this._logger = this.initLogger(this.getAgentId(), this.state.sessionId, this.state.inferenceContext.userId);
         }
         return this._logger;
     }
 
     getAgentId() {
         return this.state.inferenceContext.agentId
-    }
-
-    // ===============================
-    // Screenshot storage helpers
-    // ===============================
-    private base64ToUint8Array(base64: string): Uint8Array {
-        const binary = atob(base64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) {
-            bytes[i] = binary.charCodeAt(i);
-        }
-        return bytes;
-    }
-
-    private async uploadScreenshotToCloudflareImages(base64: string, filename: string): Promise<string> {
-        const url = `https://api.cloudflare.com/client/v4/accounts/${this.env.CLOUDFLARE_ACCOUNT_ID}/images/v1`;
-        const bytes = this.base64ToUint8Array(base64);
-        const blob = new Blob([bytes], { type: 'image/png' });
-        const form = new FormData();
-        form.append('file', blob, filename);
-
-        // Type guard for Images binding
-        type ImagesBinding = { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> };
-        const maybeImages = (this.env as unknown as { [key: string]: unknown })['IMAGES'];
-        const imagesBinding: ImagesBinding | null = (
-            typeof maybeImages === 'object' && maybeImages !== null &&
-            'fetch' in (maybeImages as Record<string, unknown>) && 
-            typeof (maybeImages as { fetch?: unknown }).fetch === 'function'
-        ) ? (maybeImages as ImagesBinding) : null;
-
-        let resp: Response;
-        if (imagesBinding) {
-            // Use Images service binding when available (no explicit token needed)
-            resp = await imagesBinding.fetch(url, { method: 'POST', body: form });
-        } else if (this.env.CLOUDFLARE_API_TOKEN) {
-            // Fallback to direct API with token
-            resp = await fetch(url, {
-                method: 'POST',
-                headers: { 'Authorization': `Bearer ${this.env.CLOUDFLARE_API_TOKEN}` },
-                body: form,
-            });
-        } else {
-            throw new Error('Cloudflare Images not available: missing IMAGES binding and CLOUDFLARE_API_TOKEN');
-        }
-
-        const json = await resp.json() as {
-            success: boolean;
-            result?: { id: string; variants?: string[] };
-            errors?: Array<{ message?: string }>;
-        };
-
-        if (!resp.ok || !json.success || !json.result) {
-            const errMsg = json.errors?.map(e => e.message).join('; ') || `status ${resp.status}`;
-            throw new Error(`Cloudflare Images upload failed: ${errMsg}`);
-        }
-
-        const variants = json.result.variants || [];
-        if (variants.length > 0) {
-            // Prefer first variant URL
-            return variants[0];
-        }
-        throw new Error('Cloudflare Images upload succeeded without variants');
-    }
-
-    private async uploadScreenshotToR2(base64: string, key: string): Promise<string> {
-        const bytes = this.base64ToUint8Array(base64);
-        await this.env.TEMPLATES_BUCKET.put(key, bytes, { httpMetadata: { contentType: 'image/png' } });
-
-        // Build a public URL served via Worker route
-        const fileName = key.split('/').pop() as string;
-        const protocol = getProtocolForHost(this.state.hostname);
-        const base = this.state.hostname ? `${protocol}://${this.state.hostname}` : '';
-        const agentId = this.state.inferenceContext.agentId;
-        const url = `${base}/api/screenshots/${encodeURIComponent(agentId)}/${encodeURIComponent(fileName)}`;
-        return url;
     }
 
     initialState: CodeGenState = {
@@ -228,6 +166,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
         mvpGenerated: false,
         shouldBeGenerating: false,
         reviewingInitiated: false,
+        projectUpdatesAccumulator: [],
     };
 
     async saveToDatabase() {
@@ -266,8 +205,10 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
     ): Promise<CodeGenState> {
 
         const { query, language, frameworks, hostname, inferenceContext, templateInfo, sandboxSessionId } = initArgs;
+        this.initLogger(inferenceContext.agentId, sandboxSessionId, inferenceContext.userId);
+        
         // Generate a blueprint
-        this.logger().info('Generating blueprint', { query, queryLength: query.length });
+        this.logger().info('Generating blueprint', { query, queryLength: query.length, imagesCount: initArgs.images?.length || 0 });
         this.logger().info(`Using language: ${language}, frameworks: ${frameworks ? frameworks.join(", ") : "none"}`);
         
         const blueprint = await generateBlueprint({
@@ -278,6 +219,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
             frameworks: frameworks!,
             templateDetails: templateInfo.templateDetails,
             templateMetaInfo: templateInfo.selection,
+            images: initArgs.images,
             stream: {
                 chunk_size: 256,
                 onChunk: (chunk) => {
@@ -372,13 +314,19 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
 
     resetSessionId() {
         const newSessionId = generateId();
-        this.logger().info(`New Sandbox sessionId initialized: ${newSessionId}`)
+        this.logger().info(`New Sandbox sessionId initialized: ${newSessionId}. Old sessionId: ${this.state.sessionId}`)
         this.setState({
             ...this.state,
             sessionId: newSessionId
         })
         // Reset sandbox service client
         this.sandboxServiceClient = undefined;
+        
+        // Clear health check interval since we're abandoning the old instance
+        if (this.healthCheckInterval !== null) {
+            clearInterval(this.healthCheckInterval);
+            this.healthCheckInterval = null;
+        }
     }
 
     getSandboxServiceClient(): BaseSandboxService {
@@ -415,6 +363,17 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
         return this.state.phasesCounter;
     }
 
+    private getOperationOptions(): OperationOptions {
+        return {
+            env: this.env,
+            agentId: this.getAgentId(),
+            context: GenerationContext.from(this.state, this.logger()),
+            logger: this.logger(),
+            inferenceContext: this.state.inferenceContext,
+            agent: this.codingAgent
+        };
+    }
+
     async generateReadme() {
         this.logger().info('Generating README.md');
         // Only generate if it doesn't exist
@@ -429,13 +388,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
             filePurpose: 'Project documentation and setup instructions'
         });
 
-        const readme = await this.operations.implementPhase.generateReadme({
-            agentId: this.getAgentId(),
-            env: this.env,
-            logger: this.logger(),
-            context:GenerationContext.from(this.state, this.logger()),
-            inferenceContext: this.state.inferenceContext,
-        });
+        const readme = await this.operations.implementPhase.generateReadme(this.getOperationOptions());
 
         this.fileManager.saveGeneratedFile(readme);
 
@@ -444,6 +397,32 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
             file: readme
         });
         this.logger().info('README.md generated successfully');
+    }
+
+    async queueUserRequest(request: string, images?: ImageAttachment[]): Promise<void> {
+        this.rechargePhasesCounter(3);
+        this.setState({
+            ...this.state,
+            pendingUserInputs: [...this.state.pendingUserInputs, request]
+        });
+        if (images && images.length > 0) {
+            this.logger().info('Storing user images in-memory for phase generation', {
+                imageCount: images.length,
+                filenames: images.map(img => img.filename)
+            });
+            this.pendingUserImages = [...this.pendingUserImages, ...images];
+        }
+    }
+
+    private fetchPendingUserRequests(): string[] {
+        const inputs = this.state.pendingUserInputs;
+        if (inputs.length > 0) {
+            this.setState({
+                ...this.state,
+                pendingUserInputs: []
+            });
+        }
+        return inputs;
     }
 
     /**
@@ -483,7 +462,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
         }
 
         let staticAnalysisCache: StaticAnalysisResponse | undefined;
-        let userSuggestions: string[] | undefined;
+        let userContext: UserContext | undefined;
 
         // Store review cycles for later use
         this.setState({
@@ -502,13 +481,13 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
                         currentDevState = executionResults.currentDevState;
                         phaseConcept = executionResults.result;
                         staticAnalysisCache = executionResults.staticAnalysis;
-                        userSuggestions = executionResults.userSuggestions;
+                        userContext = executionResults.userContext;
                         break;
                     case CurrentDevState.PHASE_IMPLEMENTING:
-                        executionResults = await this.executePhaseImplementation(phaseConcept, staticAnalysisCache, userSuggestions);
+                        executionResults = await this.executePhaseImplementation(phaseConcept, staticAnalysisCache, userContext);
                         currentDevState = executionResults.currentDevState;
                         staticAnalysisCache = executionResults.staticAnalysis;
-                        userSuggestions = undefined;
+                        userContext = undefined;
                         break;
                     case CurrentDevState.REVIEWING:
                         currentDevState = await this.executeReviewCycle();
@@ -556,17 +535,32 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
             const currentIssues = await this.fetchAllIssues();
             
             // Generate next phase with user suggestions if available
-            const userSuggestions = this.state.pendingUserInputs.length > 0 ? this.state.pendingUserInputs : undefined;
+            
+            // Get stored images if user suggestions are present
+            const pendingUserInputs = this.fetchPendingUserRequests();
+            const userContext = (pendingUserInputs.length > 0) 
+                ? {
+                    suggestions: pendingUserInputs,
+                    images: this.pendingUserImages
+                } as UserContext
+                : undefined;
 
-            if (userSuggestions && userSuggestions.length > 0) {
+            if (userContext && userContext?.suggestions && userContext.suggestions.length > 0) {
                 // Only reset pending user inputs if user suggestions were read
-                this.logger().info("Resetting pending user inputs", { userSuggestions });
-                this.setState({
-                    ...this.state,
-                    pendingUserInputs: []
+                this.logger().info("Resetting pending user inputs", { 
+                    userSuggestions: userContext.suggestions,
+                    hasImages: !!userContext.images,
+                    imageCount: userContext.images?.length || 0
                 });
+                
+                // Clear images after they're passed to phase generation
+                if (userContext?.images && userContext.images.length > 0) {
+                    this.logger().info('Clearing stored user images after passing to phase generation');
+                    this.pendingUserImages = [];
+                }
             }
-            const nextPhase = await this.generateNextPhase(currentIssues, userSuggestions);
+            
+            const nextPhase = await this.generateNextPhase(currentIssues, userContext);
                 
             if (!nextPhase) {
                 this.logger().info("No more phases to implement, transitioning to FINALIZING");
@@ -585,7 +579,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
                 currentDevState: CurrentDevState.PHASE_IMPLEMENTING,
                 result: nextPhase,
                 staticAnalysis: currentIssues.staticAnalysis,
-                userSuggestions: userSuggestions
+                userContext: userContext,
             };
         } catch (error) {
             this.logger().error("Error generating phase", error);
@@ -605,7 +599,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
     /**
      * Execute phase implementation state - implement current phase
      */
-    async executePhaseImplementation(phaseConcept?: PhaseConceptType, staticAnalysis?: StaticAnalysisResponse, userSuggestions?: string[]): Promise<{currentDevState: CurrentDevState, staticAnalysis?: StaticAnalysisResponse}> {
+    async executePhaseImplementation(phaseConcept?: PhaseConceptType, staticAnalysis?: StaticAnalysisResponse, userContext?: UserContext): Promise<{currentDevState: CurrentDevState, staticAnalysis?: StaticAnalysisResponse}> {
         try {
             this.logger().info("Executing PHASE_IMPLEMENTING state");
     
@@ -639,8 +633,8 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
                 currentIssues = await this.fetchAllIssues(true)
             }
             
-            // Implement the phase
-            await this.implementPhase(phaseConcept, currentIssues, userSuggestions);
+            // Implement the phase with user context (suggestions and images)
+            await this.implementPhase(phaseConcept, currentIssues, userContext);
     
             this.logger().info(`Phase ${phaseConcept.name} completed, generating next phase`);
 
@@ -793,33 +787,34 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
     }
 
     /**
-     * Generate next phase with raw user suggestions
+     * Generate next phase with user context (suggestions and images)
      */
-    async generateNextPhase(currentIssues: AllIssues, userSuggestions?: string[]): Promise<PhaseConceptGenerationSchemaType | undefined> {
-        const context = GenerationContext.from(this.state, this.logger());
+    async generateNextPhase(currentIssues: AllIssues, userContext?: UserContext): Promise<PhaseConceptGenerationSchemaType | undefined> {
         const issues = IssueReport.from(currentIssues);
+        
+        // Build notification message
+        let notificationMsg = "Generating next phase";
+        if (userContext?.suggestions && userContext.suggestions.length > 0) {
+            notificationMsg = `Generating next phase incorporating ${userContext.suggestions.length} user suggestion(s)`;
+        }
+        if (userContext?.images && userContext.images.length > 0) {
+            notificationMsg += ` with ${userContext.images.length} image(s)`;
+        }
+        
         // Notify phase generation start
         this.broadcast(WebSocketMessageResponses.PHASE_GENERATING, {
-            message: userSuggestions && userSuggestions.length > 0
-                ? `Generating next phase incorporating ${userSuggestions.length} user suggestions`
-                : "Generating next phase",
+            message: notificationMsg,
             issues: issues,
-            userSuggestions: userSuggestions,
+            userSuggestions: userContext?.suggestions,
         });
         
         const result = await this.operations.generateNextPhase.execute(
             {
                 issues,
-                userSuggestions,
-                isUserSuggestedPhase: userSuggestions && userSuggestions.length > 0 && this.state.mvpGenerated  // If mvpGenerated is true, then it is a purely user suggested phase
+                userContext,
+                isUserSuggestedPhase: userContext?.suggestions && userContext.suggestions.length > 0 && this.state.mvpGenerated,
             },
-            {
-                env: this.env,
-                agentId: this.getAgentId(),
-                logger: this.logger(),
-                context,
-                inferenceContext: this.state.inferenceContext,
-            }
+            this.getOperationOptions()
         )
         // Execute install commands if any
         if (result.installCommands && result.installCommands.length > 0) {
@@ -866,12 +861,18 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
      * Implement a single phase of code generation
      * Streams file generation with real-time updates and incorporates technical instructions
      */
-    async implementPhase(phase: PhaseConceptType, currentIssues: AllIssues, userSuggestions?: string[], streamChunks: boolean = true): Promise<PhaseImplementationSchemaType> {
-        const context = GenerationContext.from(this.state, this.logger());
+    async implementPhase(phase: PhaseConceptType, currentIssues: AllIssues, userContext?: UserContext, streamChunks: boolean = true): Promise<PhaseImplementationSchemaType> {
         const issues = IssueReport.from(currentIssues);
         
+        const implementationMsg = userContext?.suggestions && userContext.suggestions.length > 0
+            ? `Implementing phase: ${phase.name} with ${userContext.suggestions.length} user suggestion(s)`
+            : `Implementing phase: ${phase.name}`;
+        const msgWithImages = userContext?.images && userContext.images.length > 0
+            ? `${implementationMsg} and ${userContext.images.length} image(s)`
+            : implementationMsg;
+            
         this.broadcast(WebSocketMessageResponses.PHASE_IMPLEMENTING, {
-            message: `Implementing phase: ${phase.name}`,
+            message: msgWithImages,
             phase: phase,
             issues: issues,
         });
@@ -889,7 +890,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
                         filePurpose: filePurpose
                     });
                 },
-                userSuggestions,
+                userContext,
                 shouldAutoFix: this.state.inferenceContext.enableRealtimeCodeFix,
                 fileChunkGeneratedCallback: streamChunks ? (filePath: string, chunk: string, format: 'full_content' | 'unified_diff') => {
                     this.broadcast(WebSocketMessageResponses.FILE_CHUNK_GENERATED, {
@@ -906,13 +907,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
                     });
                 }
             },
-            {
-                env: this.env,
-                agentId: this.getAgentId(),
-                logger: this.logger(),
-                context,
-                inferenceContext: this.state.inferenceContext,
-            }
+            this.getOperationOptions()
         );
         
         this.broadcast(WebSocketMessageResponses.PHASE_VALIDATING, {
@@ -946,7 +941,9 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
         if (finalFiles.length > 0) {
             await this.deployToSandbox(finalFiles, false, phase.name);
             await this.applyDeterministicCodeFixes();
-            // await this.applyFastSmartCodeFixes();
+            if (this.state.inferenceContext.enableFastSmartCodeFix) {
+                await this.applyFastSmartCodeFixes();
+            }
         }
 
         // Validation complete
@@ -1057,7 +1054,6 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
      * Analyzes for runtime errors, static issues, and best practices
      */
     async reviewCode() {
-        const context = GenerationContext.from(this.state, this.logger());
         const issues = await this.fetchAllIssues(true);
         const issueReport = IssueReport.from(issues);
 
@@ -1071,13 +1067,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
 
         const reviewResult = await this.operations.codeReview.execute(
             {issues: issueReport},
-            {
-                env: this.env,
-                agentId: this.getAgentId(),
-                logger: this.logger(),
-                context,
-                inferenceContext: this.state.inferenceContext,
-            }
+            this.getOperationOptions()
         );
         
         // Execute commands if any
@@ -1098,7 +1088,6 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
      * Retries up to 3 times before giving up
      */
     async regenerateFile(file: FileOutputType, issues: string[], retryIndex: number = 0) {
-        const context = GenerationContext.from(this.state, this.logger());
         this.broadcast(WebSocketMessageResponses.FILE_REGENERATING, {
             message: `Regenerating file: ${file.filePath}`,
             filePath: file.filePath,
@@ -1107,13 +1096,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
         
         const result = await this.operations.regenerateFile.execute(
             {file, issues, retryIndex},
-            {
-                env: this.env,
-                agentId: this.getAgentId(),
-                logger: this.logger(),
-                context,
-                inferenceContext: this.state.inferenceContext,
-            }
+            this.getOperationOptions()
         );
 
         this.fileManager.saveGeneratedFile(result);
@@ -1306,6 +1289,12 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
         if (stateHasDeprecatedProps) {
             needsMigration = true;
         }
+
+        // Check if projectUpdatesAccumulator is not in state
+        const stateHasProjectUpdatesAccumulator = 'projectUpdatesAccumulator' in (this.state as any);
+        if (!stateHasProjectUpdatesAccumulator) {
+            needsMigration = true;
+        }
         
         // Apply migration if needed
         if (needsMigration) {
@@ -1321,7 +1310,8 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
                 generatedFilesMap: migratedFilesMap,
                 templateDetails: migratedTemplateDetails,
                 conversationMessages: migratedConversationMessages,
-                inferenceContext: migratedInferenceContext
+                inferenceContext: migratedInferenceContext,
+                projectUpdatesAccumulator: []
             };
             
             // Remove deprecated properties
@@ -1344,6 +1334,8 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
     }
 
     async fetchRuntimeErrors(clear: boolean = true) {
+        await this.waitForPreview();
+
         if (!this.state.sandboxInstanceId || !this.fileManager) {
             this.logger().warn("No sandbox instance ID available to fetch errors from.");
             return [];
@@ -1354,7 +1346,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
             if (!resp || !resp.success) {
                 this.logger().error(`Failed to fetch runtime errors: ${resp?.error || 'Unknown error'}, Will initiate redeploy`);
                 // Initiate redeploy
-                this.deployToSandbox([], true);
+                this.deployToSandbox();
                 return [];
             }
             
@@ -1363,7 +1355,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
             if (errors.filter(error => error.message.includes('Unterminated string in JSON at position')).length > 0) {
                 this.logger().error('Unterminated string in JSON at position, will initiate redeploy');
                 // Initiate redeploy
-                this.deployToSandbox([], true);
+                this.deployToSandbox();
                 return [];
             }
             
@@ -1443,44 +1435,38 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
         }
     }
 
-    // private async applyFastSmartCodeFixes() : Promise<void> {
-    //     try {
-    //         const startTime = Date.now();
-    //         this.logger().info("Applying fast smart code fixes");
-    //         // Get static analysis and do deterministic fixes
-    //         const staticAnalysis = await this.runStaticAnalysisCode();
-    //         if (staticAnalysis.typecheck.issues.length + staticAnalysis.lint.issues.length == 0) {
-    //             this.logger().info("No issues found, skipping fast smart code fixes");
-    //             return;
-    //         }
-    //         const issues = staticAnalysis.typecheck.issues.concat(staticAnalysis.lint.issues);
-    //         const allFiles = this.fileManager.getAllFiles();
-    //         const context = GenerationContext.from(this.state, this.logger());
+    private async applyFastSmartCodeFixes() : Promise<void> {
+        try {
+            const startTime = Date.now();
+            this.logger().info("Applying fast smart code fixes");
+            // Get static analysis and do deterministic fixes
+            const staticAnalysis = await this.runStaticAnalysisCode();
+            if (staticAnalysis.typecheck.issues.length + staticAnalysis.lint.issues.length == 0) {
+                this.logger().info("No issues found, skipping fast smart code fixes");
+                return;
+            }
+            const issues = staticAnalysis.typecheck.issues.concat(staticAnalysis.lint.issues);
+            const allFiles = this.fileManager.getAllFiles();
 
-    //         const fastCodeFixer = await this.operations.fastCodeFixer.execute({
-    //             query: this.state.query,
-    //             issues,
-    //             allFiles,
-    //         }, {
-    //             env: this.env,
-    //             agentId: this.getAgentId(),
-    //             context,
-    //             logger: this.logger()
-    //         });
+            const fastCodeFixer = await this.operations.fastCodeFixer.execute({
+                query: this.state.query,
+                issues,
+                allFiles,
+            }, this.getOperationOptions());
 
-    //         if (fastCodeFixer.length > 0) {
-    //             this.fileManager.saveGeneratedFiles(fastCodeFixer);
-    //             await this.deployToSandbox(fastCodeFixer);
-    //             this.logger().info("Fast smart code fixes applied successfully");
-    //         }
-    //         this.logger().info(`Fast smart code fixes applied in ${Date.now() - startTime}ms`);            
-    //     } catch (error) {
-    //         this.logger().error("Error applying fast smart code fixes:", error);
-    //         const errorMessage = error instanceof Error ? error.message : String(error);
-    //         this.broadcast(WebSocketMessageResponses.ERROR, { error: `Failed to apply fast smart code fixes: ${errorMessage}` });
-    //         return;
-    //     }
-    // }
+            if (fastCodeFixer.length > 0) {
+                this.fileManager.saveGeneratedFiles(fastCodeFixer);
+                await this.deployToSandbox(fastCodeFixer);
+                this.logger().info("Fast smart code fixes applied successfully");
+            }
+            this.logger().info(`Fast smart code fixes applied in ${Date.now() - startTime}ms`);            
+        } catch (error) {
+            this.logger().error("Error applying fast smart code fixes:", error);
+            const errorMessage = error instanceof Error ? error.message : String(error);
+            this.broadcast(WebSocketMessageResponses.ERROR, { error: `Failed to apply fast smart code fixes: ${errorMessage}` });
+            return;
+        }
+    }
 
     /**
      * Apply deterministic code fixes for common TypeScript errors
@@ -1593,40 +1579,65 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
         return { runtimeErrors, staticAnalysis, clientErrors };
     }
 
+    async waitForPreview(): Promise<void> {
+        this.logger().info("Waiting for preview");
+        if (!this.state.sandboxInstanceId) {
+            const preview = await this.deployToSandbox();
+            if (!preview) {
+                this.logger().error("Failed create preview");
+                return;
+            }
+        }
+        this.logger().info("Waiting for preview completed");
+    }
+
     async deployToSandbox(files: FileOutputType[] = [], redeploy: boolean = false, commitMessage?: string): Promise<PreviewType | null> {
         // If there's already a deployment in progress, wait for it to complete
         if (this.currentDeploymentPromise) {
-            this.logger().info('Deployment already in progress, waiting for completion before starting new deployment');
+            this.logger().info('Deployment already in progress, waiting for completion');
             try {
-                await this.currentDeploymentPromise;
+                const result = await this.currentDeploymentPromise;
+                if (result) {
+                    this.logger().info('Previous deployment completed successfully, returning its result', { result });
+                    return result;
+                }
             } catch (error) {
+                // Only proceed with new deployment if previous one failed
                 this.logger().warn('Previous deployment failed, proceeding with new deployment:', error);
             }
+            return null;
         }
-
+    
+        this.logger().info("Deploying to sandbox", { files, redeploy, commitMessage, sessionId: this.state.sessionId });
+    
         // Start the actual deployment and track it
         this.currentDeploymentPromise = this.executeDeployment(files, redeploy, commitMessage);
         
+        // Create timeout that resets session if deployment hangs
+        let timeoutId: ReturnType<typeof setTimeout> | null = null;
+        const timeoutPromise = new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(() => {
+                this.logger().warn('Deployment timed out after 60 seconds, resetting sessionId to provision new sandbox instance');
+                this.resetSessionId();
+                reject(new Error('Deployment timed out after 60 seconds'));
+            }, 60000);
+        });
+        
         try {
-            // Add 60-second timeout to the deployment promise
-            const timeoutPromise = new Promise<never>((_, reject) => {
-                setTimeout(() => {
-                    reject(new Error('Deployment timed out after 60 seconds'));
-                }, 60000);
-            });
-            
             const result = await Promise.race([
                 this.currentDeploymentPromise,
                 timeoutPromise
             ]);
             return result;
         } finally {
-            // Clear the promise when deployment is complete
+            if (timeoutId !== null) {
+                clearTimeout(timeoutId);
+            }
             this.currentDeploymentPromise = null;
         }
     }
 
-    private async createNewDeployment(): Promise<PreviewType | null> {
+    private async createNewPreview(): Promise<PreviewType | null> {
         // Create new deployment
         const templateName = this.state.templateDetails?.name || 'scratch';
         // Generate a unique suffix
@@ -1654,26 +1665,11 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
         throw new Error(`Failed to create sandbox instance: ${createResponse?.error || 'Unknown error'}`);
     }
 
-    private async executeDeployment(files: FileOutputType[] = [], redeploy: boolean = false, commitMessage?: string, retries: number = MAX_DEPLOYMENT_RETRIES): Promise<PreviewType | null> {
-        const { templateDetails, generatedFilesMap } = this.state;
+    private async ensurePreviewExists(redeploy: boolean = false) {
         let { sandboxInstanceId } = this.state;
         let previewURL: string | undefined;
         let tunnelURL: string | undefined;
-
-        if (!templateDetails) {
-            this.logger().error("Template details not available for deployment.");
-            this.broadcast(WebSocketMessageResponses.ERROR, { error: "Template details not configured." });
-            return null;
-        }
-
-        this.broadcast(WebSocketMessageResponses.DEPLOYMENT_STARTED, {
-            message: "Deploying code to sandbox service",
-            files: files.map(file => ({
-                filePath: file.filePath,
-            }))
-        });
-
-        this.logger().info("Deploying code to sandbox service");
+        let redeployed = false;
 
         // Check if the instance is running
         if (sandboxInstanceId) {
@@ -1688,61 +1684,98 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
             }
         }
 
-        try {
-            if (!sandboxInstanceId || redeploy) {
-                const results = await this.createNewDeployment();
-                if (!results || !results.runId || !results.previewURL) {
-                    this.broadcast(WebSocketMessageResponses.DEPLOYMENT_FAILED, {
-                        message: "Failed to create new deployment",
-                    });
-                    throw new Error('Failed to create new deployment');
-                }
-                sandboxInstanceId = results.runId;
-                previewURL = results.previewURL;
-                tunnelURL = results.tunnelURL;
+        if (!sandboxInstanceId || redeploy) {
+            const results = await this.createNewPreview();
+            if (!results || !results.runId || !results.previewURL) {
+                throw new Error('Failed to create new deployment');
+            }
+            sandboxInstanceId = results.runId;
+            previewURL = results.previewURL;
+            tunnelURL = results.tunnelURL;
+            redeployed = true;
+            this.setState({
+                ...this.state,
+                sandboxInstanceId,
+            });
 
-                this.setState({
-                    ...this.state,
-                    sandboxInstanceId,
+            if (this.state.commandsHistory && this.state.commandsHistory.length > 0) {
+                // Run all commands in background
+                let cmds = this.state.commandsHistory;
+                if (cmds.length > 10) {
+                    cmds =  Array.from(new Set(this.state.commandsHistory));
+                    // I am aware this will messup the ordering of commands and may cause issues but those would be in very rare cases
+                    // because usually LLMs will only generate install commands or rm commands. 
+                    // This is to handle the bug still present in a lot of apps because of an exponential growth of commands
+                }
+                this.getSandboxServiceClient().executeCommands(sandboxInstanceId, cmds);
+                this.broadcast(WebSocketMessageResponses.COMMAND_EXECUTING, {
+                    message: "Executing setup commands",
+                    commands: cmds,
                 });
-
-                if (this.state.commandsHistory && this.state.commandsHistory.length > 0) {
-                    // Run all commands in background
-                    let cmds = this.state.commandsHistory;
-                    if (cmds.length > 10) {
-                        cmds =  Array.from(new Set(this.state.commandsHistory));
-                        // I am aware this will messup the ordering of commands and may cause issues but those would be in very rare cases
-                        // because usually LLMs will only generate install commands or rm commands. 
-                        // This is to handle the bug still present in a lot of apps because of an exponential growth of commands
-                    }
-                    this.getSandboxServiceClient().executeCommands(sandboxInstanceId, cmds);
-                    this.broadcast(WebSocketMessageResponses.COMMAND_EXECUTING, {
-                        message: "Executing setup commands",
-                        commands: cmds,
-                    });
-                }
-
-                // Launch a set interval to check the health of the deployment. If it fails, redeploy
-                const checkHealthInterval = setInterval(async () => {
-                    const status = await this.getSandboxServiceClient().getInstanceStatus(sandboxInstanceId!);
-                    if (!status || !status.success) {
-                        this.logger().error(`DEPLOYMENT CHECK FAILED: Failed to get status for instance ${sandboxInstanceId}, redeploying...`);
-                        clearInterval(checkHealthInterval);
-                        await this.executeDeployment([], true);
-                    }
-                }, 2000);
-
-                // Launch a static analysis on the codebase in the background to build cache
-                this.runStaticAnalysisCode();
             }
 
+            // Clear any existing health check interval before creating a new one
+            if (this.healthCheckInterval !== null) {
+                clearInterval(this.healthCheckInterval);
+                this.healthCheckInterval = null;
+            }
+
+            // Launch a set interval to check the health of the deployment. If it fails, redeploy
+            this.healthCheckInterval = setInterval(async () => {
+                // Don't trigger redeploy if there's already a deployment in progress
+                if (this.currentDeploymentPromise !== null) {
+                    return;
+                }
+                
+                const status = await this.getSandboxServiceClient().getInstanceStatus(sandboxInstanceId!);
+                if (!status || !status.success || !status.isHealthy) {
+                    this.logger().error(`DEPLOYMENT CHECK FAILED: Failed to get status for instance ${sandboxInstanceId}, redeploying...`);
+                    // Clear the interval to prevent it from running again
+                    if (this.healthCheckInterval !== null) {
+                        clearInterval(this.healthCheckInterval);
+                        this.healthCheckInterval = null;
+                    }
+                    await this.deployToSandbox([], true);
+                }
+            }, 5000);
+
+            // Launch a static analysis on the codebase in the background to build cache
+            // this.runStaticAnalysisCode();
+        }
+
+        return {
+            sandboxInstanceId,
+            previewURL,
+            tunnelURL,
+            redeployed,
+        };
+    }
+
+    private async executeDeployment(files: FileOutputType[] = [], redeploy: boolean = false, commitMessage?: string, retries: number = MAX_DEPLOYMENT_RETRIES): Promise<PreviewType | null> {
+        try {
+            this.broadcast(WebSocketMessageResponses.DEPLOYMENT_STARTED, {
+                message: "Deploying code to sandbox service",
+                files: files.map(file => ({
+                    filePath: file.filePath,
+                }))
+            });
+    
+            this.logger().info("Deploying code to sandbox service");
+    
+            const {
+                sandboxInstanceId,
+                previewURL,
+                tunnelURL,
+                redeployed,
+            } = await this.ensurePreviewExists(redeploy);
+            
             // Deploy files
-            const filesToWrite = files.length > 0 
+            const filesToWrite = files.length > 0 && !redeployed    // If redeployed, we should write all files again
                 ? files.map(file => ({
                     filePath: file.filePath,
                     fileContents: file.fileContents
                 }))
-                : Object.values(generatedFilesMap).map(file => ({
+                : Object.values(this.state.generatedFilesMap).map(file => ({
                     filePath: file.filePath,
                     fileContents: file.fileContents
                 }));
@@ -1768,9 +1801,9 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
 
             return preview;
         } catch (error) {
-            this.logger().error("Error deploying to sandbox service:", error);
+            this.logger().error("Error deploying to sandbox service:", error, { sessionId: this.state.sessionId, sandboxInstanceId: this.state.sandboxInstanceId });
             const errorMsg = error instanceof Error ? error.message : String(error);
-            if (errorMsg.includes('Network connection lost') || errorMsg.includes('Container service disconnected')) {
+            if (errorMsg.includes('Network connection lost') || errorMsg.includes('Container service disconnected') || errorMsg.includes('Internal error in Durable Object storage')) {
                 // For this particular error, reset the sandbox sessionId
                 this.resetSessionId();
             }
@@ -1800,6 +1833,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
     async deployToCloudflare(): Promise<{ deploymentUrl?: string; workersUrl?: string } | null> {
         try {
             this.logger().info('Starting Cloudflare deployment');
+            await this.waitForPreview();
             this.broadcast(WebSocketMessageResponses.CLOUDFLARE_DEPLOYMENT_STARTED, {
                 message: 'Starting deployment to Cloudflare Workers...',
                 instanceId: this.state.sandboxInstanceId,
@@ -1879,7 +1913,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
             // Broadcast success message
             this.broadcast(WebSocketMessageResponses.CLOUDFLARE_DEPLOYMENT_COMPLETED, {
                 message: deploymentResult.message || 'Successfully deployed to Cloudflare Workers!',
-                deploymentUrl
+                deploymentUrl,
             });
 
             return { deploymentUrl };
@@ -1914,10 +1948,6 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
         }
     }
 
-    async getNextAction(): Promise<AgentActionType> {
-        return { action: 'No action', data: {} };
-    }
-
     async onMessage(connection: Connection, message: string): Promise<void> {
         handleWebSocketMessage(this, connection, message);
     }
@@ -1926,22 +1956,31 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
         handleWebSocketClose(connection);
     }
 
-    public broadcast<T extends WebSocketMessageType>(type: T, data: WebSocketMessageData<T>): void;
-    public broadcast(msg: string | ArrayBuffer | ArrayBufferView<ArrayBufferLike>, without?: string[]): void;
-    
-    public broadcast(
-        typeOrMsg: WebSocketMessageType | string | ArrayBuffer | ArrayBufferView<ArrayBufferLike>, 
-        dataOrWithout?: WebSocketMessageData<WebSocketMessageType> | unknown
-    ): void {
-        // // Send the event to the conversational assistant if its a relevant event
-        // if (this.operations.processUserMessage.isProjectUpdateType(typeOrMsg)) {
-        //     const messages = this.operations.processUserMessage.processProjectUpdates(typeOrMsg, dataOrWithout as WebSocketMessageData<WebSocketMessageType>, this.logger());
-        //     this.setState({
-        //         ...this.state,
-        //         conversationMessages: [...this.state.conversationMessages, ...messages]
-        //     });
-        // }
-        broadcastToConnections(this, typeOrMsg as WebSocketMessageType, dataOrWithout as WebSocketMessageData<WebSocketMessageType>);
+    private async onProjectUpdate(message: string): Promise<void> {
+        this.setState({
+            ...this.state,
+            projectUpdatesAccumulator: [...this.state.projectUpdatesAccumulator, message]
+        });
+    }
+
+    private async getAndResetProjectUpdates() {
+        const projectUpdates = this.state.projectUpdatesAccumulator || [];
+        this.setState({
+            ...this.state,
+            projectUpdatesAccumulator: []
+        });
+        return projectUpdates;
+    }
+
+    public broadcast<T extends WebSocketMessageType>(msg: T, data?: WebSocketMessageData<T>): void {
+        if (this.operations.processUserMessage.isProjectUpdateType(msg)) {
+            let message = msg as string;
+            if (data && 'message' in data) {
+                message = (data as { message: string }).message;
+            }
+            this.onProjectUpdate(message);
+        }
+        broadcastToConnections(this, msg, data || {} as WebSocketMessageData<T>);
     }
 
     /**
@@ -2048,21 +2087,6 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
             source: 'webhook'
         });
     }
-
-    // /**
-    //  * Get project dependencies from state and package.json
-    //  */
-    // private getDependencies(): Record<string, string> {
-    //     const state = this.state;
-    //     const deps = state.templateDetails?.deps || {};
-    //     // Add additional dependencies from the last package.json
-    //     if (state.lastPackageJson) {
-    //         const parsedPackageJson = JSON.parse(state.lastPackageJson);
-    //         Object.assign(deps, parsedPackageJson.dependencies as Record<string, string>);
-    //         this.logger().info(`Adding dependencies from last package.json: ${Object.keys(parsedPackageJson.dependencies).join(', ')}`);
-    //     }
-    //     return deps;
-    // }
 
     /**
      * Execute commands with retry logic
@@ -2208,6 +2232,15 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
         });
     }
 
+    async getLogs(_reset?: boolean): Promise<string> {
+        const response = await this.getSandboxServiceClient().getLogs(this.state.sandboxInstanceId!);
+        if (response.success) {
+            return `STDOUT: ${response.logs.stdout}\nSTDERR: ${response.logs.stderr}`;
+        } else {
+            return `Failed to get logs, ${response.error}`;
+        }
+    }
+
     /**
      * Delete files from the file manager
      */
@@ -2240,6 +2273,8 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
             if (!this.state.generatedFilesMap || Object.keys(this.state.generatedFilesMap).length === 0) {
                 throw new Error('No generated files available for export');
             }
+
+            await this.waitForPreview();
 
             // Broadcast export started
             this.broadcast(WebSocketMessageResponses.GITHUB_EXPORT_STARTED, {
@@ -2322,16 +2357,19 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
      * Handle user input during conversational code generation
      * Processes user messages and updates pendingUserInputs state
      */
-    async handleUserInput(userMessage: string): Promise<void> {
+    async handleUserInput(userMessage: string, images?: ImageAttachment[]): Promise<void> {
         try {
             this.logger().info('Processing user input message', { 
                 messageLength: userMessage.length,
-                pendingInputsCount: this.state.pendingUserInputs.length 
+                pendingInputsCount: this.state.pendingUserInputs.length,
+                hasImages: !!images && images.length > 0,
+                imageCount: images?.length || 0
             });
 
-            const context = GenerationContext.from(this.state, this.logger());
             // Just fetch runtime errors
             const errors = await this.fetchRuntimeErrors(false);
+            const projectUpdates = await this.getAndResetProjectUpdates();
+            this.logger().info('Passing context to user conversation processor', { errors, projectUpdates });
 
             // Process the user message using conversational assistant
             const conversationalResponse = await this.operations.processUserMessage.execute(
@@ -2351,9 +2389,11 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
                             tool,
                         });
                     },
-                    errors
+                    errors,
+                    projectUpdates,
+                    images
                 }, 
-                { env: this.env, agentId: this.getAgentId(), context, logger: this.logger(), inferenceContext: this.state.inferenceContext }
+                this.getOperationOptions()
             );
 
             const { conversationResponse, messages } = conversationalResponse;
@@ -2361,21 +2401,6 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
                 ...this.state,
                 conversationMessages: messages
             });
-
-            if (conversationResponse.enhancedUserRequest.length > 0) {
-                this.rechargePhasesCounter(3);
-                // Add enhanced request to pending user inputs
-                const updatedPendingInputs = [
-                    ...this.state.pendingUserInputs,
-                    conversationResponse.enhancedUserRequest
-                ];
-
-                // Update state with new pending input
-                this.setState({
-                    ...this.state,
-                    pendingUserInputs: updatedPendingInputs
-                });
-            }
 
              if (!this.isGenerating) {
                 // If idle, start generation process
@@ -2387,19 +2412,97 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
 
             this.logger().info('User input processed successfully', {
                 responseLength: conversationResponse.userResponse.length,
-                enhancedRequestLength: conversationResponse.enhancedUserRequest.length,
             });
 
         } catch (error) {
             this.logger().error('Error handling user input:', error);
             if (error instanceof RateLimitExceededError) {
-                this.broadcast(WebSocketMessageResponses.RATE_LIMIT_ERROR, error);
+                this.logger().error('throwing Rate limit exceeded', error);
+                this.broadcast(WebSocketMessageResponses.RATE_LIMIT_ERROR, {
+                    error
+                });
                 return;
             }
             this.broadcast(WebSocketMessageResponses.ERROR, {
                 error: `Error processing user input: ${error instanceof Error ? error.message : String(error)}`
             });
         }
+    }
+
+    // ===============================
+    // Screenshot storage helpers
+    // ===============================
+    
+    private base64ToUint8Array(base64: string): Uint8Array {
+        const binary = atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+        }
+        return bytes;
+    }
+
+    private async uploadScreenshotToCloudflareImages(base64: string, filename: string): Promise<string> {
+        const url = `https://api.cloudflare.com/client/v4/accounts/${this.env.CLOUDFLARE_ACCOUNT_ID}/images/v1`;
+        const bytes = this.base64ToUint8Array(base64);
+        const blob = new Blob([bytes], { type: 'image/png' });
+        const form = new FormData();
+        form.append('file', blob, filename);
+
+        // Type guard for Images binding
+        type ImagesBinding = { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> };
+        const maybeImages = (this.env as unknown as { [key: string]: unknown })['IMAGES'];
+        const imagesBinding: ImagesBinding | null = (
+            typeof maybeImages === 'object' && maybeImages !== null &&
+            'fetch' in (maybeImages as Record<string, unknown>) && 
+            typeof (maybeImages as { fetch?: unknown }).fetch === 'function'
+        ) ? (maybeImages as ImagesBinding) : null;
+
+        let resp: Response;
+        if (imagesBinding) {
+            // Use Images service binding when available (no explicit token needed)
+            resp = await imagesBinding.fetch(url, { method: 'POST', body: form });
+        } else if (this.env.CLOUDFLARE_API_TOKEN) {
+            // Fallback to direct API with token
+            resp = await fetch(url, {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${this.env.CLOUDFLARE_API_TOKEN}` },
+                body: form,
+            });
+        } else {
+            throw new Error('Cloudflare Images not available: missing IMAGES binding and CLOUDFLARE_API_TOKEN');
+        }
+
+        const json = await resp.json() as {
+            success: boolean;
+            result?: { id: string; variants?: string[] };
+            errors?: Array<{ message?: string }>;
+        };
+
+        if (!resp.ok || !json.success || !json.result) {
+            const errMsg = json.errors?.map(e => e.message).join('; ') || `status ${resp.status}`;
+            throw new Error(`Cloudflare Images upload failed: ${errMsg}`);
+        }
+
+        const variants = json.result.variants || [];
+        if (variants.length > 0) {
+            // Prefer first variant URL
+            return variants[0];
+        }
+        throw new Error('Cloudflare Images upload succeeded without variants');
+    }
+
+    private async uploadScreenshotToR2(base64: string, key: string): Promise<string> {
+        const bytes = this.base64ToUint8Array(base64);
+        await this.env.TEMPLATES_BUCKET.put(key, bytes, { httpMetadata: { contentType: 'image/png' } });
+
+        // Build a public URL served via Worker route
+        const fileName = key.split('/').pop() as string;
+        const protocol = getProtocolForHost(this.state.hostname);
+        const base = `${protocol}://${this.env.CUSTOM_DOMAIN}`;
+        const agentId = this.state.inferenceContext.agentId;
+        const url = `${base}/api/screenshots/${encodeURIComponent(agentId)}/${encodeURIComponent(fileName)}`;
+        return url;
     }
 
     /**
@@ -2409,6 +2512,16 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
         url: string, 
         viewport: { width: number; height: number } = { width: 1280, height: 720 }
     ): Promise<string> {
+        if (!this.env.DB || !this.getAgentId()) {
+            const error = 'Cannot capture screenshot: DB or agentId not available';
+            this.logger().warn(error);
+            this.broadcast(WebSocketMessageResponses.SCREENSHOT_CAPTURE_ERROR, {
+                error,
+                configurationError: true
+            });
+            throw new Error(error);
+        }
+
         if (!url) {
             const error = 'URL is required for screenshot capture';
             this.broadcast(WebSocketMessageResponses.SCREENSHOT_CAPTURE_ERROR, {
@@ -2443,7 +2556,7 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
                     viewport: viewport,
                     gotoOptions: {
                         waitUntil: 'networkidle0',
-                        timeout: 30000
+                        timeout: 10000
                     },
                     screenshotOptions: {
                         fullPage: false,
@@ -2561,191 +2674,6 @@ export class SimpleCodeGeneratorAgent extends Agent<Env, CodeGenState> {
             }
             
             throw new Error(`Screenshot capture failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
-        }
-    }
-
-
-    /**
-     * Save screenshot data to database - now triggers server-side screenshot capture
-     */
-    public async saveScreenshotToDatabase(screenshotData: ScreenshotData): Promise<void> {
-        if (!this.env.DB || !this.getAgentId()) {
-            const error = 'Cannot capture screenshot: DB or agentId not available';
-            this.logger().warn(error);
-            this.broadcast(WebSocketMessageResponses.SCREENSHOT_CAPTURE_ERROR, {
-                error,
-                url: screenshotData.url,
-                viewport: screenshotData.viewport,
-                configurationError: true
-            });
-            return;
-        }
-
-        try {
-            // Trigger server-side screenshot capture via REST API
-            const screenshotUrl = await this.captureScreenshot(
-                screenshotData.url,
-                screenshotData.viewport
-            );
-
-            this.logger().info('Screenshot captured and saved successfully', {
-                url: screenshotData.url,
-                viewport: screenshotData.viewport,
-                timestamp: screenshotData.timestamp,
-                screenshotUrl
-            });
-            
-            // // Update agent state with latest screenshot
-            // this.setState({
-            //     ...this.state,
-            //     latestScreenshot: {
-            //         ...screenshotData,
-            //         screenshot: screenshotUrl // Store base64 data URL
-            //     }
-            // });
-            
-        } catch (error) {
-            this.logger().error('Failed to capture and save screenshot:', error);
-            // Error was already broadcast by captureScreenshot method
-            // Don't throw - we don't want screenshot failures to break the generation flow
-        }
-    }
-
-    /**
-     * Execute a terminal command received from the frontend
-     * Uses the same infrastructure as the existing executeCommands method
-     */
-    async executeTerminalCommand(command: string, connection?: Connection): Promise<void> {
-        try {
-            this.logger().info('Executing terminal command', { command });
-            
-            // Send server log
-            const serverLogMessage = {
-                message: `Executing command: ${command}`,
-                level: 'info' as const,
-                timestamp: Date.now(),
-                source: 'terminal'
-            };
-            
-            if (connection) {
-                this.sendToConnection(connection, WebSocketMessageResponses.SERVER_LOG, serverLogMessage);
-            } else {
-                this.broadcast(WebSocketMessageResponses.SERVER_LOG, serverLogMessage);
-            }
-
-            const sanitizedCommand = command.trim();
-            if (!sanitizedCommand) {
-                throw new Error('Empty command');
-            }
-
-            const state = this.state;
-            if (!state.sandboxInstanceId) {
-                throw new Error('No sandbox instance available for executing commands');
-            }
-
-            // Use the existing sandbox service to execute the command
-            this.broadcast(WebSocketMessageResponses.COMMAND_EXECUTING, {
-                message: "Executing terminal command",
-                commands: [sanitizedCommand]
-            });
-
-            const resp = await this.getSandboxServiceClient().executeCommands(
-                state.sandboxInstanceId,
-                [sanitizedCommand]
-            );
-
-            if (!resp || !resp.results) {
-                throw new Error('Failed to execute command');
-            }
-
-            // Send the command output back to terminal
-            for (const result of resp.results) {
-                if (result.output) {
-                    const outputMessage = {
-                        output: result.output,
-                        outputType: result.success ? 'stdout' as const : 'stderr' as const,
-                        timestamp: Date.now()
-                    };
-                    
-                    if (connection) {
-                        this.sendToConnection(connection, WebSocketMessageResponses.TERMINAL_OUTPUT, outputMessage);
-                    } else {
-                        this.broadcast(WebSocketMessageResponses.TERMINAL_OUTPUT, outputMessage);
-                    }
-                }
-                
-                if (result.error) {
-                    const errorMessage = {
-                        output: result.error,
-                        outputType: 'stderr' as const,
-                        timestamp: Date.now()
-                    };
-                    
-                    if (connection) {
-                        this.sendToConnection(connection, WebSocketMessageResponses.TERMINAL_OUTPUT, errorMessage);
-                    } else {
-                        this.broadcast(WebSocketMessageResponses.TERMINAL_OUTPUT, errorMessage);
-                    }
-                }
-
-                // Show exit code if non-zero
-                if (result.exitCode !== 0) {
-                    const exitCodeMessage = {
-                        output: `Command exited with code ${result.exitCode}`,
-                        outputType: 'stderr' as const,
-                        timestamp: Date.now()
-                    };
-                    
-                    if (connection) {
-                        this.sendToConnection(connection, WebSocketMessageResponses.TERMINAL_OUTPUT, exitCodeMessage);
-                    } else {
-                        this.broadcast(WebSocketMessageResponses.TERMINAL_OUTPUT, exitCodeMessage);
-                    }
-                }
-            }
-            
-        } catch (error) {
-            this.logger().error('Error executing terminal command:', error);
-            
-            const errorMessage = {
-                output: `Error: ${error instanceof Error ? error.message : String(error)}`,
-                outputType: 'stderr' as const,
-                timestamp: Date.now()
-            };
-            
-            if (connection) {
-                this.sendToConnection(connection, WebSocketMessageResponses.TERMINAL_OUTPUT, errorMessage);
-            } else {
-                this.broadcast(WebSocketMessageResponses.TERMINAL_OUTPUT, errorMessage);
-            }
-        }
-    }
-
-    /**
-     * Send a server log message to terminals
-     */
-    broadcastServerLog(message: string, level: 'info' | 'warn' | 'error' | 'debug' = 'info', source?: string): void {
-        this.broadcast(WebSocketMessageResponses.SERVER_LOG, {
-            message,
-            level,
-            timestamp: Date.now(),
-            source
-        });
-    }
-
-    /**
-     * Send message to a specific connection
-     */
-    private sendToConnection(
-        connection: Connection, 
-        type: string, 
-        data: any
-    ): void {
-        try {
-            const message = { type, ...data };
-            connection.send(JSON.stringify(message));
-        } catch (error) {
-            this.logger().error('Error sending message to connection:', error);
         }
     }
 }

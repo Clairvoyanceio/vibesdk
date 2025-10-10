@@ -155,7 +155,7 @@ export async function enforceAuthRequirement(c: Context<AppEnv>) : Promise<Respo
 		c.set('sessionId', userSession.sessionId);
 		Sentry.setUser({ id: user.id, email: user.email });
 
-        const config = await getUserConfigurableSettings(c.env, user.id, c.get('config'));
+        const config = await getUserConfigurableSettings(c.env, user.id);
         c.set('config', config);
 
         try {
@@ -173,7 +173,7 @@ export async function enforceAuthRequirement(c: Context<AppEnv>) : Promise<Respo
     const env = c.env;
     const result = await routeAuthChecks(user, env, requirement, params);
     if (!result.success) {
-        logger.warn('Authentication check failed', result.response);
+        logger.warn('Authentication check failed', result.response, requirement, user);
         return result.response;
     }
 }
